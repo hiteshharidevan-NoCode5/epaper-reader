@@ -159,7 +159,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
       if (_frozenSelection != null) {
         _copySelectedText(_frozenSelection!);
       } else {
-        _copyFullPageText();
+        _openSelectableTextSheet();
       }
       return true;
     }
@@ -211,8 +211,8 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
     });
   }
 
-  // --- COPY FULL PAGE TEXT TO CLIPBOARD ---
-  Future<void> _copyFullPageText() async {
+  // --- INTERACTIVE TEXT SELECTION SHEET ---
+  Future<void> _openSelectableTextSheet() async {
     if (_pdfBytes == null) return;
     try {
       final doc = sf.PdfDocument(inputBytes: _pdfBytes!);
@@ -220,6 +220,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
       final text = extractor.extractText(
         startPageIndex: _currentPage - 1,
         endPageIndex: _currentPage - 1,
+        layoutText: true,
       ).trim();
       doc.dispose();
 
@@ -230,15 +231,70 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
         );
         return;
       }
-      await Clipboard.setData(ClipboardData(text: text));
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Copied page $_currentPage text (${text.length} chars) to clipboard')),
+      showModalBottomSheet(
+        context: context,
+        isScrollControlled: true,
+        backgroundColor: const Color(0xFF1E1E1E),
+        builder: (ctx) => DraggableScrollableSheet(
+          initialChildSize: 0.65,
+          minChildSize: 0.4,
+          maxChildSize: 0.92,
+          expand: false,
+          builder: (_, scrollCtrl) => Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'Select Text — Page $_currentPage',
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                    ),
+                    const Spacer(),
+                    FilledButton.icon(
+                      icon: const Icon(Icons.copy_all_rounded, size: 16),
+                      label: const Text('Copy All'),
+                      onPressed: () async {
+                        await Clipboard.setData(ClipboardData(text: text));
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('Copied full page text to clipboard')),
+                          );
+                        }
+                      },
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.close_rounded),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                  ],
+                ),
+                const Text(
+                  'Long-press any word below to drag selection handles and copy.',
+                  style: TextStyle(fontSize: 12, color: Colors.white60),
+                ),
+                const Divider(),
+                Expanded(
+                  child: SingleChildScrollView(
+                    controller: scrollCtrl,
+                    child: SelectableText(
+                      text,
+                      style: const TextStyle(fontSize: 15, height: 1.5, color: Colors.white),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       );
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Copy failed: $e')),
+        SnackBar(content: Text('Text extraction failed: $e')),
       );
     }
   }
@@ -278,10 +334,22 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
         endPageIndex: _currentPage - 1,
       );
 
+      final expandedRect = pdfSelRect.inflate(8.0);
       final buffer = StringBuffer();
       for (final line in lines) {
-        if (line.bounds.overlaps(pdfSelRect)) {
-          buffer.writeln(line.text);
+        final words = line.wordCollection;
+        if (words.isEmpty) {
+          if (line.bounds.overlaps(expandedRect)) buffer.writeln(line.text);
+        } else {
+          final matchedWords = <String>[];
+          for (final w in words) {
+            if (w.bounds.overlaps(expandedRect)) {
+              matchedWords.add(w.text);
+            }
+          }
+          if (matchedWords.isNotEmpty) {
+            buffer.writeln(matchedWords.join(' '));
+          }
         }
       }
       doc.dispose();
@@ -591,7 +659,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
               focusNode: FocusNode(canRequestFocus: false),
               tooltip: 'Copy Page Text (Ctrl+C)',
               icon: const Icon(Icons.copy_all_rounded),
-              onPressed: _copyFullPageText,
+              onPressed: _openSelectableTextSheet,
             ),
             IconButton(
               focusNode: FocusNode(canRequestFocus: false),
