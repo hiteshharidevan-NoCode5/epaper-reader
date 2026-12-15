@@ -1,3 +1,4 @@
+import 'text_select_screen.dart';
 import 'dart:io';
 import 'dart:async';
 import 'dart:typed_data';
@@ -211,7 +212,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
     });
   }
 
-  // --- INTERACTIVE TEXT SELECTION SHEET ---
+  // --- OPEN FULL-PAGE NATIVE TEXT SELECTION SCREEN ---
   Future<void> _openSelectableTextSheet() async {
     if (_pdfBytes == null) return;
     try {
@@ -227,67 +228,16 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
       if (text.isEmpty) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('No embedded text on this page (image-only scan).')),
+          const SnackBar(content: Text('No embedded text on this page (scanned image PDF).')),
         );
         return;
       }
       if (!mounted) return;
-      showModalBottomSheet(
-        context: context,
-        isScrollControlled: true,
-        backgroundColor: const Color(0xFF1E1E1E),
-        builder: (ctx) => DraggableScrollableSheet(
-          initialChildSize: 0.65,
-          minChildSize: 0.4,
-          maxChildSize: 0.92,
-          expand: false,
-          builder: (_, scrollCtrl) => Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      'Select Text — Page $_currentPage',
-                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                    ),
-                    const Spacer(),
-                    FilledButton.icon(
-                      icon: const Icon(Icons.copy_all_rounded, size: 16),
-                      label: const Text('Copy All'),
-                      onPressed: () async {
-                        await Clipboard.setData(ClipboardData(text: text));
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        if (mounted) {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            const SnackBar(content: Text('Copied full page text to clipboard')),
-                          );
-                        }
-                      },
-                    ),
-                    IconButton(
-                      icon: const Icon(Icons.close_rounded),
-                      onPressed: () => Navigator.pop(ctx),
-                    ),
-                  ],
-                ),
-                const Text(
-                  'Long-press any word below to drag selection handles and copy.',
-                  style: TextStyle(fontSize: 12, color: Colors.white60),
-                ),
-                const Divider(),
-                Expanded(
-                  child: SingleChildScrollView(
-                    controller: scrollCtrl,
-                    child: SelectableText(
-                      text,
-                      style: const TextStyle(fontSize: 15, height: 1.5, color: Colors.white),
-                    ),
-                  ),
-                ),
-              ],
-            ),
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => TextSelectScreen(
+            pageNumber: _currentPage,
+            pageText: text,
           ),
         ),
       );
