@@ -3,7 +3,6 @@ import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:pdfx/pdfx.dart' as pdfx;
@@ -49,7 +48,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
 
   pdfx.PdfController? _pdfController;
   Uint8List? _pdfBytes;
-  final GlobalKey _captureKey = GlobalKey();
+  final GlobalKey _viewerBoxKey = GlobalKey();
 
   String _documentTitle = 'NuzEPpr';
   int _pageCount = 0;
@@ -57,19 +56,20 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
   bool _isLoading = false;
   int _viewerKey = 0;
 
-  // --- INDEPENDENT FUNCTION 1: FIND ---
+  // --- 1. FIND ---
   bool _showFindBar = false;
   final TextEditingController _findCtrl = TextEditingController();
   List _findMatches = [];
   int _activeMatchIdx = -1;
   bool _isSearching = false;
 
-  // --- INDEPENDENT FUNCTION 2: SELECT (ARTICLE CLIPPING) ---
+  // --- 2. SELECT & COPY ---
   bool _isSelectMode = false;
   Offset? _dragStart;
   Offset? _dragCurrent;
+  Rect? _frozenSelection;
 
-  // --- INDEPENDENT FUNCTION 3: CPU / RAM / FPS MONITOR ---
+  // --- 3. CPU / RAM / FPS ---
   bool _showCpuHud = false;
   Timer? _cpuTimer;
   double _rssMb = 0;
@@ -155,10 +155,18 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
       setState(() => _showFindBar = !_showFindBar);
       return true;
     }
+    if (isCtrl && key == LogicalKeyboardKey.keyC && _pdfController != null) {
+      if (_frozenSelection != null) {
+        _copySelectedText(_frozenSelection!);
+      } else {
+        _copyFullPageText();
+      }
+      return true;
+    }
     if (_showFindBar) return false;
 
     if (key == LogicalKeyboardKey.keyS && _pdfController != null) {
-      _takeScreenshot();
+      _saveRenderedClipping(null);
       return true;
     }
     if (key == LogicalKeyboardKey.digit0 || key == LogicalKeyboardKey.numpad0) {
@@ -183,11 +191,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
     }
     if (key == LogicalKeyboardKey.escape) {
       if (_isSelectMode) {
-        setState(() {
-          _isSelectMode = false;
-          _dragStart = null;
-          _dragCurrent = null;
-        });
+        _clearSelection();
         return true;
       }
       if (_pdfController != null) {
@@ -196,6 +200,195 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
       }
     }
     return false;
+  }
+
+  void _clearSelection() {
+    setState(() {
+      _isSelectMode = false;
+      _dragStart = null;
+      _dragCurrent = null;
+      _frozenSelection = null;
+    });
+  }
+
+  // --- COPY FULL PAGE TEXT TO CLIPBOARD ---
+  Future<void> _copyFullPageText() async {
+    if (_pdfBytes == null) return;
+    try {
+      final doc = sf.PdfDocument(inputBytes: _pdfBytes!);
+      final extractor = sf.PdfTextExtractor(doc);
+      final text = extractor.extractText(
+        startPageIndex: _currentPage - 1,
+        endPageIndex: _currentPage - 1,
+      ).trim();
+      doc.dispose();
+
+      if (text.isEmpty) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No embedded text on this page (image-only scan).')),
+        );
+        return;
+      }
+      await Clipboard.setData(ClipboardData(text: text));
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Copied page $_currentPage text (${text.length} chars) to clipboard')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Copy failed: $e')),
+      );
+    }
+  }
+
+  // --- COPY SELECTED BOX TEXT TO CLIPBOARD ---
+  Future<void> _copySelectedText(Rect selRect) async {
+    if (_pdfBytes == null) return;
+    final box = _viewerBoxKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final viewSize = box.size;
+
+    try {
+      final doc = sf.PdfDocument(inputBytes: _pdfBytes!);
+      final page = doc.pages[_currentPage - 1];
+      final pdfW = page.size.width;
+      final pdfH = page.size.height;
+
+      // Map screen viewport coordinates -> PDF page coordinates (BoxFit.contain)
+      final scale = (viewSize.width / pdfW) < (viewSize.height / pdfH)
+          ? (viewSize.width / pdfW)
+          : (viewSize.height / pdfH);
+      final renderedW = pdfW * scale;
+      final renderedH = pdfH * scale;
+      final offsetX = (viewSize.width - renderedW) / 2.0;
+      final offsetY = (viewSize.height - renderedH) / 2.0;
+
+      final pdfSelRect = Rect.fromLTRB(
+        ((selRect.left - offsetX) / scale).clamp(0.0, pdfW),
+        ((selRect.top - offsetY) / scale).clamp(0.0, pdfH),
+        ((selRect.right - offsetX) / scale).clamp(0.0, pdfW),
+        ((selRect.bottom - offsetY) / scale).clamp(0.0, pdfH),
+      );
+
+      final extractor = sf.PdfTextExtractor(doc);
+      final lines = extractor.extractTextLines(
+        startPageIndex: _currentPage - 1,
+        endPageIndex: _currentPage - 1,
+      );
+
+      final buffer = StringBuffer();
+      for (final line in lines) {
+        if (line.bounds.overlaps(pdfSelRect)) {
+          buffer.writeln(line.text);
+        }
+      }
+      doc.dispose();
+
+      final extracted = buffer.toString().trim();
+      if (extracted.isEmpty) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No selectable text inside box — tap Save Image instead.')),
+        );
+        return;
+      }
+
+      await Clipboard.setData(ClipboardData(text: extracted));
+      if (!mounted) return;
+      _clearSelection();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Copied selected text (${extracted.length} chars) to clipboard')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Select copy failed: $e')),
+      );
+    }
+  }
+
+  // --- RENDER & SAVE CROPPED IMAGE DIRECTLY FROM PDF (BYPASSES SCOPED STORAGE BLOCK) ---
+  Future<void> _saveRenderedClipping(Rect? selRect) async {
+    if (_pdfBytes == null) return;
+    final box = _viewerBoxKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final viewSize = box.size;
+
+    try {
+      final pdfDoc = await pdfx.PdfDocument.openData(_pdfBytes!);
+      final page = await pdfDoc.getPage(_currentPage);
+      final renderW = page.width * 2.0;
+      final renderH = page.height * 2.0;
+      final pageImg = await page.render(
+        width: renderW,
+        height: renderH,
+        format: pdfx.PdfPageImageFormat.png,
+        backgroundColor: '#FFFFFF',
+      );
+      await page.close();
+      await pdfDoc.close();
+
+      if (pageImg == null) return;
+      Uint8List outBytes = pageImg.bytes;
+
+      if (selRect != null && selRect.width > 12 && selRect.height > 12) {
+        final scale = (viewSize.width / renderW) < (viewSize.height / renderH)
+            ? (viewSize.width / renderW)
+            : (viewSize.height / renderH);
+        final renderedW = renderW * scale;
+        final renderedH = renderH * scale;
+        final offsetX = (viewSize.width - renderedW) / 2.0;
+        final offsetY = (viewSize.height - renderedH) / 2.0;
+
+        final cropSrc = Rect.fromLTRB(
+          ((selRect.left - offsetX) / scale).clamp(0.0, renderW),
+          ((selRect.top - offsetY) / scale).clamp(0.0, renderH),
+          ((selRect.right - offsetX) / scale).clamp(0.0, renderW),
+          ((selRect.bottom - offsetY) / scale).clamp(0.0, renderH),
+        );
+
+        if (cropSrc.width > 10 && cropSrc.height > 10) {
+          final codec = await ui.instantiateImageCodec(pageImg.bytes);
+          final frame = await codec.getNextFrame();
+          final recorder = ui.PictureRecorder();
+          final canvas = Canvas(recorder);
+          final dst = Rect.fromLTWH(0, 0, cropSrc.width, cropSrc.height);
+          canvas.drawImageRect(frame.image, cropSrc, dst, Paint());
+          final croppedImg = await recorder.endRecording().toImage(
+            cropSrc.width.round(),
+            cropSrc.height.round(),
+          );
+          final bd = await croppedImg.toByteData(format: ui.ImageByteFormat.png);
+          if (bd != null) outBytes = bd.buffer.asUint8List();
+        }
+      }
+
+      final prefix = selRect != null ? 'Clip' : 'ePaper';
+      final fileName = '${prefix}_p${_currentPage}_${DateTime.now().millisecondsSinceEpoch}.png';
+
+      // Save via Android MediaStore / FilePicker saveFile so Android 11-16 never blocks it
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save Newspaper Clipping',
+        fileName: fileName,
+        type: FileType.image,
+        bytes: outBytes,
+      );
+
+      if (!mounted) return;
+      _clearSelection();
+      if (savedPath != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Saved: $fileName')),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save image failed: $e')),
+      );
+    }
   }
 
   Future<void> _runFind(String query) async {
@@ -264,83 +457,6 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
     });
   }
 
-  Future<void> _saveCroppedSelection(Rect selRect) async {
-    if (_pdfController == null || selRect.width < 12 || selRect.height < 12) return;
-    try {
-      final boundary =
-          _captureKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-      if (boundary == null) return;
-
-      const ratio = 2.5;
-      final ui.Image fullImg = await boundary.toImage(pixelRatio: ratio);
-
-      final recorder = ui.PictureRecorder();
-      final canvas = Canvas(recorder);
-      final src = Rect.fromLTWH(
-        selRect.left * ratio,
-        selRect.top * ratio,
-        selRect.width * ratio,
-        selRect.height * ratio,
-      );
-      final dst = Rect.fromLTWH(0, 0, src.width, src.height);
-      canvas.drawImageRect(fullImg, src, dst, Paint());
-
-      final cropped = await recorder.endRecording().toImage(
-        src.width.round(),
-        src.height.round(),
-      );
-      final byteData = await cropped.toByteData(format: ui.ImageByteFormat.png);
-      if (byteData == null) return;
-
-      final fileName = 'Clip_p${_currentPage}_${DateTime.now().millisecondsSinceEpoch}.png';
-      final dir = Directory('/storage/emulated/0/Download');
-      if (!await dir.exists()) await dir.create(recursive: true);
-      await File('${dir.path}/$fileName').writeAsBytes(byteData.buffer.asUint8List());
-
-      if (!mounted) return;
-      setState(() {
-        _isSelectMode = false;
-        _dragStart = null;
-        _dragCurrent = null;
-      });
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Saved clipping: $fileName in Downloads')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Clip failed: $e')),
-      );
-    }
-  }
-
-  Future<void> _takeScreenshot() async {
-    if (_pdfController == null) return;
-    try {
-      final boundary =
-          _captureKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
-      if (boundary == null) return;
-      final image = await boundary.toImage(pixelRatio: 2.0);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      if (byteData == null) return;
-
-      final fileName = 'ePaper_p${_currentPage}_${DateTime.now().millisecondsSinceEpoch}.png';
-      final dir = Directory('/storage/emulated/0/Download');
-      if (!await dir.exists()) await dir.create(recursive: true);
-      await File('${dir.path}/$fileName').writeAsBytes(byteData.buffer.asUint8List());
-
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Saved screenshot: $fileName in Downloads')),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Screenshot failed: $e')),
-      );
-    }
-  }
-
   Future<void> _loadPdfData(Uint8List bytes, String title) async {
     setState(() => _isLoading = true);
     try {
@@ -360,6 +476,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
         _isLoading = false;
         _findMatches = [];
         _activeMatchIdx = -1;
+        _clearSelection();
         _viewerKey++;
       });
     } catch (e) {
@@ -401,7 +518,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
       _pageCount = 0;
       _currentPage = 1;
       _showFindBar = false;
-      _isSelectMode = false;
+      _clearSelection();
     });
   }
 
@@ -427,9 +544,10 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final Rect? selectionRect = (_dragStart != null && _dragCurrent != null)
-        ? Rect.fromPoints(_dragStart!, _dragCurrent!)
-        : null;
+    final Rect? activeRect = _frozenSelection ??
+        ((_dragStart != null && _dragCurrent != null)
+            ? Rect.fromPoints(_dragStart!, _dragCurrent!)
+            : null);
 
     return Scaffold(
       appBar: AppBar(
@@ -451,22 +569,29 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
             ),
             IconButton(
               focusNode: FocusNode(canRequestFocus: false),
-              tooltip: 'Select & Clip Article',
+              tooltip: 'Select Area (Copy Text / Clip Image)',
               icon: Icon(
                 Icons.crop_rounded,
                 color: _isSelectMode ? Colors.tealAccent : null,
               ),
-              onPressed: () => setState(() {
-                _isSelectMode = !_isSelectMode;
-                _dragStart = null;
-                _dragCurrent = null;
-              }),
+              onPressed: () {
+                if (_isSelectMode) {
+                  _clearSelection();
+                } else {
+                  setState(() {
+                    _isSelectMode = true;
+                    _dragStart = null;
+                    _dragCurrent = null;
+                    _frozenSelection = null;
+                  });
+                }
+              },
             ),
             IconButton(
               focusNode: FocusNode(canRequestFocus: false),
-              tooltip: 'Screenshot View (S)',
-              icon: const Icon(Icons.camera_alt_outlined),
-              onPressed: _takeScreenshot,
+              tooltip: 'Copy Page Text (Ctrl+C)',
+              icon: const Icon(Icons.copy_all_rounded),
+              onPressed: _copyFullPageText,
             ),
             IconButton(
               focusNode: FocusNode(canRequestFocus: false),
@@ -608,10 +733,45 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
             Container(
               width: double.infinity,
               color: const Color(0xFF0E2F2D),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
-              child: const Text(
-                'Select Mode: Drag your finger across any article to save a clean PNG clip.',
-                style: TextStyle(fontSize: 12, color: Colors.tealAccent),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _frozenSelection == null
+                          ? 'Drag a box over any article to select it.'
+                          : 'Selection ready:',
+                      style: const TextStyle(fontSize: 12, color: Colors.tealAccent),
+                    ),
+                  ),
+                  if (_frozenSelection != null) ...[
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.teal,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      icon: const Icon(Icons.copy_rounded, size: 15),
+                      label: const Text('Copy Text', style: TextStyle(fontSize: 12)),
+                      onPressed: () => _copySelectedText(_frozenSelection!),
+                    ),
+                    const SizedBox(width: 6),
+                    FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.blueGrey.shade700,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      icon: const Icon(Icons.image_outlined, size: 15),
+                      label: const Text('Save Image', style: TextStyle(fontSize: 12)),
+                      onPressed: () => _saveRenderedClipping(_frozenSelection!),
+                    ),
+                  ],
+                  IconButton(
+                    icon: const Icon(Icons.close_rounded, size: 18, color: Colors.tealAccent),
+                    onPressed: _clearSelection,
+                  ),
+                ],
               ),
             ),
           Expanded(
@@ -647,29 +807,32 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
                         ),
                       )
                     : Stack(
+                        key: _viewerBoxKey,
                         children: [
-                          RepaintBoundary(
-                            key: _captureKey,
-                            child: pdfx.PdfView(
-                              key: ValueKey('pdf_view_$_viewerKey'),
-                              controller: _pdfController!,
-                              scrollDirection: Axis.horizontal,
-                              pageSnapping: true,
-                              onDocumentLoaded: (doc) {
-                                setState(() => _pageCount = doc.pagesCount);
-                              },
-                              onPageChanged: (page) {
-                                setState(() => _currentPage = page);
-                              },
-                              builders: pdfx.PdfViewBuilders<pdfx.DefaultBuilderOptions>(
-                                options: const pdfx.DefaultBuilderOptions(),
-                                documentLoaderBuilder: (_) =>
-                                    const Center(child: CircularProgressIndicator()),
-                                pageLoaderBuilder: (_) =>
-                                    const Center(child: CircularProgressIndicator()),
-                                errorBuilder: (_, error) => Center(
-                                  child: Text('Error rendering page: $error'),
-                                ),
+                          pdfx.PdfView(
+                            key: ValueKey('pdf_view_$_viewerKey'),
+                            controller: _pdfController!,
+                            scrollDirection: Axis.horizontal,
+                            pageSnapping: true,
+                            onDocumentLoaded: (doc) {
+                              setState(() => _pageCount = doc.pagesCount);
+                            },
+                            onPageChanged: (page) {
+                              setState(() {
+                                _currentPage = page;
+                                _frozenSelection = null;
+                                _dragStart = null;
+                                _dragCurrent = null;
+                              });
+                            },
+                            builders: pdfx.PdfViewBuilders<pdfx.DefaultBuilderOptions>(
+                              options: const pdfx.DefaultBuilderOptions(),
+                              documentLoaderBuilder: (_) =>
+                                  const Center(child: CircularProgressIndicator()),
+                              pageLoaderBuilder: (_) =>
+                                  const Center(child: CircularProgressIndicator()),
+                              errorBuilder: (_, error) => Center(
+                                child: Text('Error rendering page: $error'),
                               ),
                             ),
                           ),
@@ -677,6 +840,7 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
                             Positioned.fill(
                               child: GestureDetector(
                                 onPanStart: (d) => setState(() {
+                                  _frozenSelection = null;
                                   _dragStart = d.localPosition;
                                   _dragCurrent = d.localPosition;
                                 }),
@@ -684,25 +848,28 @@ class _ReaderHomeScreenState extends State<ReaderHomeScreen> {
                                   _dragCurrent = d.localPosition;
                                 }),
                                 onPanEnd: (_) {
-                                  if (selectionRect != null) {
-                                    _saveCroppedSelection(selectionRect);
+                                  if (_dragStart != null && _dragCurrent != null) {
+                                    final r = Rect.fromPoints(_dragStart!, _dragCurrent!);
+                                    if (r.width > 12 && r.height > 12) {
+                                      setState(() => _frozenSelection = r);
+                                    }
                                   }
                                 },
                                 child: Container(
                                   color: Colors.black26,
-                                  child: selectionRect == null
+                                  child: activeRect == null
                                       ? null
                                       : Stack(
                                           children: [
                                             Positioned.fromRect(
-                                              rect: selectionRect,
+                                              rect: activeRect,
                                               child: Container(
                                                 decoration: BoxDecoration(
                                                   border: Border.all(
                                                     color: Colors.tealAccent,
                                                     width: 2,
                                                   ),
-                                                  color: Colors.tealAccent.withOpacity(0.15),
+                                                  color: Colors.tealAccent.withOpacity(0.18),
                                                 ),
                                               ),
                                             ),
